@@ -174,3 +174,40 @@ impl Encoder<HttpResponse> for HttpIpcCodec {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipelined_requests_decode_at_every_split() -> Result<()> {
+        let first = b"POST /first HTTP/1.1\r\nContent-Length: 6\r\n\r\n\0\r\n\r\n\xff";
+        let second = b"GET /second HTTP/1.1\r\n\r\n";
+        let wire = [first.as_slice(), second.as_slice()].concat();
+        let expected = [
+            (Method::POST, "/first", &b"\0\r\n\r\n\xff"[..]),
+            (Method::GET, "/second", &b""[..]),
+        ];
+
+        for split in 0..=wire.len() {
+            let mut codec = HttpIpcCodec::new(128, 256);
+            let mut buffer = BytesMut::new();
+            let mut decoded = 0;
+            for (chunk, received) in [(&wire[..split], split), (&wire[split..], wire.len())] {
+                buffer.extend_from_slice(chunk);
+                while let Some(request) = codec.decode(&mut buffer)? {
+                    let (method, path, body) = &expected[decoded];
+                    assert_eq!(&request.method, method);
+                    assert_eq!(request.uri.path(), *path);
+                    assert_eq!(&request.body[..], *body);
+                    decoded += 1;
+                }
+                let complete = usize::from(received >= first.len()) + usize::from(received == wire.len());
+                assert_eq!(decoded, complete, "split {split}, received {received}");
+                let consumed = [0, first.len(), wire.len()][complete];
+                assert_eq!(&buffer[..], &wire[consumed..received]);
+            }
+        }
+        Ok(())
+    }
+}

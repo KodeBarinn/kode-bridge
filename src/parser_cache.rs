@@ -282,10 +282,14 @@ impl ResponseCache {
 
     /// Store response in cache
     pub fn put(&self, key: CacheKey, response: CachedResponse) {
+        if self.max_entries == 0 {
+            return;
+        }
+
         let mut cache = self.cache.lock();
 
         // Simple eviction: remove oldest entries if over limit
-        if cache.len() >= self.max_entries {
+        if cache.len() >= self.max_entries && !cache.contains_key(&key) {
             // Find oldest entry to remove
             let oldest_key = cache
                 .iter()
