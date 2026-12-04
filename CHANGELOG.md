@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-04
+
+### Fixed
+
+- Wake waiting connection checkouts when a connection returns to the pool, so they can reuse it before their timeout.
+- Keep the response cache within its configured capacity, including at zero capacity, and preserve other entries when updating an existing key.
+- Respect the configured bounds for decorrelated retry jitter, including sub-millisecond delays and a maximum below the base delay.
+
+### Performance
+
+- Reduce checkout latency under contention by letting a woken waiter claim an idle connection before registering to wait again.
+
 ## [0.6.0] - 2026-11-16
 
 ### Changed
