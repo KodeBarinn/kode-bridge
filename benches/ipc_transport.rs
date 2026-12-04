@@ -1,11 +1,12 @@
 #![allow(clippy::panic)]
 
 use bytes::Bytes;
-use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, BatchSize, BenchmarkId, Criterion, Throughput};
 use futures::future::join_all;
 use kode_bridge::ipc_http_client::{ClientConfig, IpcHttpClient};
 use kode_bridge::ipc_http_server::{HttpResponse, IpcHttpServer, Router, ServerConfig};
-use kode_bridge::pool::PoolConfig;
+use kode_bridge::pool::{ConnectionPool, PoolConfig};
+use kode_bridge::Endpoint;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -262,6 +263,89 @@ fn bench_concurrent_burst(c: &mut Criterion, context: &BenchContext) {
     group.finish();
 }
 
+// Every caller must observe the single held slot before the holder returns it.
+#[allow(
+    clippy::expect_used,
+    clippy::future_not_send,
+    reason = "one task polls the wave; errors invalidate timing"
+)]
+async fn checkout_wave(pool: &ConnectionPool) -> (Duration, Duration) {
+    let held = pool
+        .get_connection()
+        .await
+        .expect("claim the only pool slot");
+    let started = std::cell::Cell::new(0);
+    let wave_start = Instant::now();
+    let wave = join_all((0..BURST_SIZE).map(|_| async {
+        started.set(started.get() + 1);
+        let start = Instant::now();
+        let lease = pool.get_connection().await.expect("queued checkout failed");
+        let latency = start.elapsed();
+        drop(lease);
+        latency
+    }));
+    tokio::pin!(wave);
+    assert!(futures::poll!(&mut wave).is_pending());
+    assert_eq!(started.get(), BURST_SIZE);
+    drop(held);
+    let latencies = wave.await;
+    (wave_start.elapsed(), latencies.into_iter().sum())
+}
+
+// Run with cargo bench --features full --bench ipc_transport -- --checkout-samples.
+#[allow(
+    clippy::expect_used,
+    reason = "failed setup or checkout invalidates the fixed workload"
+)]
+fn sample_checkout(context: &BenchContext) {
+    const WAVES: usize = 32_768;
+    let samples = WAVES * BURST_SIZE;
+    let mut config = client_config(true).pool_config;
+    config.max_size = 1;
+    let endpoint = Endpoint::new(&context.endpoint).expect("valid benchmark endpoint");
+    let pool = ConnectionPool::new(endpoint, config);
+    context.runtime.block_on(async {
+        pool.preheat_for_puts(1).await;
+        assert_eq!(pool.stats().total_connections, 1);
+        for _ in 0..256 {
+            checkout_wave(&pool).await;
+        }
+
+        let mut queued_latency = Duration::ZERO;
+        let mut queued_elapsed = Duration::ZERO;
+        for _ in 0..WAVES {
+            let (elapsed, latency) = checkout_wave(&pool).await;
+            queued_elapsed += elapsed;
+            queued_latency += latency;
+        }
+        print_checkout_sample("queued", samples, queued_latency, queued_elapsed);
+
+        let mut idle_latency = Duration::ZERO;
+        let start = Instant::now();
+        for _ in 0..samples {
+            let checkout = Instant::now();
+            let lease = pool.get_connection().await.expect("idle checkout failed");
+            idle_latency += checkout.elapsed();
+            drop(lease);
+        }
+        print_checkout_sample("idle", samples, idle_latency, start.elapsed());
+    });
+}
+
+fn print_checkout_sample(workload: &str, successes: usize, latency: Duration, elapsed: Duration) {
+    // Every acquisition is checked above; an error aborts instead of reporting a successful sample.
+    println!(
+        "{}",
+        json!({
+            "workload": workload,
+            "successes": successes,
+            "timeouts": 0,
+            "latency_sum_ns": latency.as_nanos(),
+            "elapsed_ns": elapsed.as_nanos(),
+        })
+    );
+}
+
 fn benchmark_ipc_transport(c: &mut Criterion) {
     let context = BenchContext::new();
     bench_connection_costs(c, &context);
@@ -270,4 +354,11 @@ fn benchmark_ipc_transport(c: &mut Criterion) {
 }
 
 criterion_group!(benches, benchmark_ipc_transport);
-criterion_main!(benches);
+fn main() {
+    if std::env::args().any(|arg| arg == "--checkout-samples") {
+        sample_checkout(&BenchContext::new());
+    } else {
+        benches();
+        Criterion::default().configure_from_args().final_summary();
+    }
+}

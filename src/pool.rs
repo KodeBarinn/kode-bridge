@@ -315,7 +315,12 @@ impl ConnectionPoolInner {
             }
             tokio::select! {
                 permit = &mut acquire => break permit.map_err(|_| KodeBridgeError::custom("Semaphore closed"))?,
-                () = returned => {}
+                () = returned => {
+                    // Claim a returned stream before registering another notification.
+                    if let Some((stream, permit)) = self.get_pooled_connection() {
+                        return Ok((Some(stream), permit));
+                    }
+                }
             }
         };
 
