@@ -359,7 +359,7 @@ pub fn global_response_cache() -> &'static ResponseCache {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(kode_bridge_loom)))]
 mod tests {
     use super::*;
 
@@ -387,6 +387,17 @@ mod tests {
             assert_eq!(result.1, "/api");
             assert_eq!(result.2.len(), 1);
         }
+    }
+
+    #[test]
+    fn outstanding_leases_return_to_a_bounded_warmed_cache() {
+        let cache = HttpParserCache::new(2);
+        let first = cache.get();
+        let second = cache.get();
+        cache.warm_up(1);
+        drop(first);
+        drop(second);
+        assert_eq!(cache.size(), 2);
     }
 
     #[test]

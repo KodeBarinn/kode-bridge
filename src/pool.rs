@@ -6,7 +6,7 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, trace, warn};
 
 /// Configuration for connection pool
@@ -152,6 +152,7 @@ struct ConnectionPoolInner {
     config: PoolConfig,
     connections: Mutex<VecDeque<IdleConnection>>,
     semaphore: Arc<Semaphore>,
+    idle_available: Notify,
     /// Number of checked-out connections currently in use.
     active_connections: std::sync::atomic::AtomicUsize,
     #[cfg(windows)]
@@ -163,6 +164,7 @@ impl ConnectionPoolInner {
         Self {
             endpoint,
             semaphore: Arc::new(Semaphore::new(config.max_size)),
+            idle_available: Notify::new(),
             connections: Mutex::new(VecDeque::new()),
             active_connections: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(windows)]
@@ -236,6 +238,7 @@ impl ConnectionPoolInner {
                         last_used: Instant::now(),
                         permit,
                     });
+                    self.idle_available.notify_one();
                     successful += 1;
                 }
                 Err(_) => {
@@ -299,6 +302,29 @@ impl ConnectionPoolInner {
         })
     }
 
+    async fn take_idle_or_reserve(&self) -> Result<(Option<IpcStream>, OwnedSemaphorePermit)> {
+        let acquire = Arc::clone(&self.semaphore).acquire_owned();
+        tokio::pin!(acquire);
+        let permit = loop {
+            let returned = self.idle_available.notified();
+            tokio::pin!(returned);
+            // Register before inspecting the queue so concurrent returns cannot be missed.
+            returned.as_mut().enable();
+            if let Some((stream, permit)) = self.get_pooled_connection() {
+                return Ok((Some(stream), permit));
+            }
+            tokio::select! {
+                permit = &mut acquire => break permit.map_err(|_| KodeBridgeError::custom("Semaphore closed"))?,
+                () = returned => {}
+            }
+        };
+
+        // A reusable stream may have arrived as the semaphore granted capacity.
+        Ok(self
+            .get_pooled_connection()
+            .map_or((None, permit), |(stream, idle_permit)| (Some(stream), idle_permit)))
+    }
+
     fn return_connection(&self, stream: IpcStream, permit: OwnedSemaphorePermit, reusable: bool) {
         self.active_connections
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -324,6 +350,7 @@ impl ConnectionPoolInner {
         };
 
         if kept {
+            self.idle_available.notify_one();
             trace!("Returned connection to pool, {} total", pool_size);
         } else {
             trace!("Pool full, dropping connection");
@@ -367,36 +394,23 @@ impl ConnectionPool {
 
     /// Get a connection from the pool
     pub async fn get_connection(&self) -> Result<PooledConnection> {
-        if let Some((stream, permit)) = self.inner.get_pooled_connection() {
-            self.inner
-                .active_connections
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(PooledConnection::new(stream, permit, Arc::clone(&self.inner)));
-        }
-
-        let timeout = self.inner.config.connection_timeout();
-        let permit = tokio::time::timeout(timeout, Arc::clone(&self.inner.semaphore).acquire_owned())
-            .await
-            .map_err(|_| KodeBridgeError::timeout(timeout.as_millis() as u64))?
-            .map_err(|_| KodeBridgeError::custom("Semaphore closed"))?;
-
-        if let Some((stream, pooled_permit)) = self.inner.get_pooled_connection() {
-            drop(permit);
-            self.inner
-                .active_connections
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(PooledConnection::new(stream, pooled_permit, Arc::clone(&self.inner)));
-        }
-
-        match self.inner.create_connection().await {
-            Ok(stream) => {
-                self.inner
-                    .active_connections
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(PooledConnection::new(stream, permit, Arc::clone(&self.inner)))
-            }
-            Err(e) => Err(e),
-        }
+        let (stream, permit) = if let Some(connection) = self.inner.get_pooled_connection() {
+            connection
+        } else {
+            let timeout = self.inner.config.connection_timeout();
+            let (idle, permit) = tokio::time::timeout(timeout, self.inner.take_idle_or_reserve())
+                .await
+                .map_err(|_| KodeBridgeError::timeout(timeout.as_millis() as u64))??;
+            let stream = match idle {
+                Some(stream) => stream,
+                None => self.inner.create_connection().await?,
+            };
+            (stream, permit)
+        };
+        self.inner
+            .active_connections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(PooledConnection::new(stream, permit, Arc::clone(&self.inner)))
     }
 
     /// Get a fresh connection optimized for PUT requests

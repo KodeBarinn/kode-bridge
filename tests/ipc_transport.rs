@@ -7,7 +7,7 @@ use kode_bridge::ipc_http_client::{ClientConfig, IpcHttpClient};
 use kode_bridge::ipc_http_server::{HttpResponse, IpcHttpServer, Router, ServerConfig};
 use kode_bridge::ipc_stream_client::{IpcStreamClient, StreamClientConfig};
 use kode_bridge::ipc_stream_server::{IpcStreamServer, StreamMessage, StreamServerConfig, StreamSource};
-use kode_bridge::pool::PoolConfig;
+use kode_bridge::pool::{ConnectionPool, PoolConfig, PooledConnection};
 use kode_bridge::Result;
 use serde_json::{json, Value};
 use std::error::Error;
@@ -284,6 +284,90 @@ async fn http_methods_headers_and_payloads_round_trip() -> TestResult {
 
     drop(client);
     server.stop().await
+}
+
+#[tokio::test]
+async fn cached_connection_can_be_checked_out_without_a_timer() -> TestResult {
+    let endpoint = unique_endpoint("idle-no-timer");
+    let server = HttpServerGuard::start(endpoint.clone(), server_config(), test_router()).await?;
+    let pool = ConnectionPool::new(kode_bridge::Endpoint::new(endpoint)?, client_config(true).pool_config);
+    pool.preheat_for_puts(1).await;
+    assert_eq!(pool.stats().total_connections, 1);
+
+    std::thread::spawn(move || futures::executor::block_on(pool.get_connection()))
+        .join()
+        .map_err(|_| "idle checkout panicked outside Tokio")??;
+    server.stop().await
+}
+
+#[tokio::test]
+async fn pool_timeout_preserves_capacity_and_fresh_acquisition_skips_idle_streams() -> TestResult {
+    let endpoint = unique_endpoint("pool-deadline");
+    let server = HttpServerGuard::start(endpoint.clone(), server_config(), test_router()).await?;
+    let mut config = client_config(true).pool_config;
+    config.max_size = 1;
+    config.connection_timeout_ms = 25;
+    let pool = ConnectionPool::new(kode_bridge::Endpoint::new(endpoint)?, config);
+    let held = pool.get_connection().await?;
+    assert!(matches!(
+        timeout(REQUEST_TIMEOUT, pool.get_connection()).await?,
+        Err(kode_bridge::KodeBridgeError::Timeout { duration_ms: 25 })
+    ));
+    drop(held);
+    assert!(matches!(
+        timeout(REQUEST_TIMEOUT, pool.get_fresh_connection()).await?,
+        Err(kode_bridge::KodeBridgeError::Timeout { .. })
+    ));
+    assert_eq!(pool.stats().total_connections, 1);
+    assert_eq!(pool.stats().available_permits, 0);
+    server.stop().await
+}
+
+async fn registered_pool_waiter(pool: &ConnectionPool) -> TestResult<JoinHandle<Result<PooledConnection>>> {
+    let pool = pool.clone();
+    let (registered_tx, registered_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut waiting = std::pin::pin!(pool.get_connection());
+        assert!(futures::poll!(&mut waiting).is_pending(), "pool should be at capacity");
+        let _ = registered_tx.send(());
+        waiting.await
+    });
+    timeout(REQUEST_TIMEOUT, registered_rx).await??;
+    Ok(task)
+}
+
+async fn wait_for_pool_return(reusable: bool) -> TestResult {
+    let endpoint = unique_endpoint("pool-waiter");
+    let server = HttpServerGuard::start(endpoint.clone(), server_config(), test_router()).await?;
+    let mut config = client_config(true).pool_config;
+    config.max_size = 1;
+    let pool = ConnectionPool::new(kode_bridge::Endpoint::new(endpoint)?, config);
+    let mut held = pool.get_connection().await?;
+    let cancelled = registered_pool_waiter(&pool).await?;
+    let waiting = registered_pool_waiter(&pool).await?;
+    if !reusable {
+        held.invalidate();
+    }
+    drop(held);
+    // The current-thread runtime lets us cancel the first waiter before it can claim the return.
+    cancelled.abort();
+    assert!(matches!(timeout(REQUEST_TIMEOUT, cancelled).await?, Err(e) if e.is_cancelled()));
+    let mut next = timeout(REQUEST_TIMEOUT, waiting).await???;
+    assert_eq!(pool.stats().active_connections, 1);
+    next.invalidate();
+    drop(next);
+    assert_eq!(pool.stats().available_permits, 1);
+    server.stop().await
+}
+
+#[tokio::test]
+async fn blocked_pool_waiter_wakes_after_reusable_return() -> TestResult {
+    wait_for_pool_return(true).await
+}
+
+#[tokio::test]
+async fn blocked_pool_waiter_wakes_after_invalidated_return() -> TestResult {
+    wait_for_pool_return(false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
