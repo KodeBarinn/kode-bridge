@@ -60,6 +60,13 @@ test:
 	@echo "🧪 Running tests..."
 	cargo test --all-features
 
+# Sample retry decisions and backoff arithmetic, including jitter precision.
+.PHONY: mutation-retry
+mutation-retry:
+	cargo mutants --file src/retry.rs --all-features --output target \
+		--re 'replace (>= with <|<= with >) in RetryExecutor::default_should_retry|replace (\* with \+|- with \+) in RetryExecutor::calculate_delay' \
+		--cargo-arg=--lib --cargo-arg=--locked --cargo-test-arg=retry::tests::
+
 # Build in release mode with optimization
 build:
 	@echo "🏗️  Building release version..."

@@ -381,12 +381,13 @@ impl RetryExecutor {
             }
             JitterStrategy::Decorrelated => {
                 // Decorrelated jitter: next_delay = random_between(base_delay, last_delay * 3)
-                let min_delay = self.config.base_delay.as_millis() as u64;
-                let max_delay = std::cmp::min(
-                    (state.last_delay.as_millis() as u64 * 3).max(min_delay),
-                    self.config.max_delay.as_millis() as u64,
-                );
-                Duration::from_millis(random_range(min_delay..=max_delay))
+                let min_delay = self.config.base_delay.min(self.config.max_delay);
+                let max_delay = state
+                    .last_delay
+                    .saturating_mul(3)
+                    .clamp(min_delay, self.config.max_delay);
+                let delay_ms = random_range(min_delay.as_millis()..=max_delay.as_millis());
+                Duration::from_nanos_u128(delay_ms * 1_000_000).max(min_delay)
             }
         };
 
@@ -641,6 +642,46 @@ mod tests {
         state.attempt = 3;
         let delay3 = executor.calculate_delay(&mut state);
         assert_eq!(delay3, Duration::from_millis(400));
+    }
+
+    #[test]
+    fn default_policy_retries_server_errors_and_limits_pool_retries() {
+        let executor = RetryExecutor::new(RetryConfig::new());
+        assert!(executor.default_should_retry(&KodeBridgeError::ServerError { status: 500 }, 1));
+        assert!(executor.default_should_retry(&KodeBridgeError::PoolExhausted, 5));
+        assert!(!executor.default_should_retry(&KodeBridgeError::PoolExhausted, 6));
+    }
+
+    #[test]
+    fn linear_backoff_starts_at_base_and_stops_at_maximum() {
+        let executor = RetryExecutor::new(
+            RetryConfig::new()
+                .base_delay(Duration::from_millis(10))
+                .linear_backoff(Duration::from_millis(4))
+                .max_delay(Duration::from_millis(15))
+                .jitter(JitterStrategy::None),
+        );
+        let mut state = RetryState::new();
+        for (attempt, expected_ms) in [(1, 10), (2, 14), (3, 15)] {
+            state.attempt = attempt;
+            assert_eq!(executor.calculate_delay(&mut state), Duration::from_millis(expected_ms));
+        }
+    }
+
+    #[test]
+    fn decorrelated_backoff_respects_a_cap_below_the_base_delay() {
+        for cap in [
+            Duration::ZERO,
+            Duration::from_micros(500),
+            Duration::from_millis(5),
+        ] {
+            let config = RetryConfig::new()
+                .max_delay(cap)
+                .jitter(JitterStrategy::Decorrelated);
+            let mut state = RetryState::new();
+            state.attempt = 1;
+            assert_eq!(RetryExecutor::new(config).calculate_delay(&mut state), cap);
+        }
     }
 
     #[test]
